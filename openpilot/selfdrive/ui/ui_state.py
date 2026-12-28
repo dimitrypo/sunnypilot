@@ -18,6 +18,7 @@ from openpilot.selfdrive.modeld.helpers import chestnut_compiled
 from openpilot.selfdrive.selfdrived.alertmanager import OFFROAD_ALERTS
 
 from openpilot.selfdrive.ui.sunnypilot.ui_state import UIStateSP, DeviceSP
+from openpilot.selfdrive.ui.sunnypilot.tesla_status import tesla_steering_pause_status
 
 BACKLIGHT_OFFROAD = 65 if HARDWARE.get_device_type() == "mici" else 50
 BACKLIGHT_MIN = 30  # the lowest backlight the display shows properly
@@ -211,7 +212,8 @@ class UIState(UIStateSP):
       else:
         self.status = UIStatus.ENGAGED if ss.enabled else UIStatus.DISENGAGED
 
-      self.status = UIStatus(UIStateSP.update_status(ss, self.sm["selfdriveStateSP"], self.sm["onroadEvents"]))
+      status = UIStateSP.update_status(ss, self.sm["selfdriveStateSP"], self.sm["onroadEvents"])
+      self.status = UIStatus(tesla_steering_pause_status(self, status))
 
     # Check for engagement state changes
     if self.engaged != self._engaged_prev:

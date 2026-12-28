@@ -12,12 +12,15 @@ from collections.abc import Callable
 
 from opendbc.car import structs
 from opendbc.car.can_definitions import CanRecvCallable, CanSendCallable
+from opendbc.car.carlog import carlog
 from opendbc.car.chrysler.values import ChryslerFlags
 from opendbc.car.ford.values import FordFlags
 from opendbc.car.gm.values import GMFlags
 from opendbc.car.honda.values import HondaFlags
 from opendbc.car.hyundai.values import HyundaiFlags
 from opendbc.car.subaru.values import SubaruFlags
+from opendbc.car.tesla.teslacan import get_steer_ctrl_type
+from opendbc.car.tesla.values import CAR as TESLA
 from opendbc.car.toyota.values import ToyotaFlags, ToyotaSafetyFlags
 from opendbc.car.volkswagen.values import VolkswagenFlags
 from opendbc.sunnypilot.car.hyundai.enable_radar_tracks import enable_radar_tracks as hyundai_enable_radar_tracks
@@ -25,6 +28,7 @@ from opendbc.sunnypilot.car.hyundai.longitudinal.helpers import LongitudinalTuni
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP
 from opendbc.sunnypilot.car.rivian.values import RivianFlagsSP
 from opendbc.sunnypilot.car.subaru.values_ext import SubaruFlagsSP, SubaruSafetyFlagsSP
+from opendbc.sunnypilot.car.tesla.coop_steering import CoopSteeringCarController
 from opendbc.sunnypilot.car.tesla.values import MadsScreenButtonType, TeslaFlagsSP, TeslaSafetyFlagsSP
 from opendbc.sunnypilot.car.toyota.values import ToyotaFlagsSP, ToyotaSafetyFlagsSP
 
@@ -138,9 +142,22 @@ def _initialize_custom_longitudinal_tuning(CI, CP: structs.CarParams, CP_SP: str
 def _initialize_coop_steering(CP: structs.CarParams, CP_SP: structs.CarParamsSP,
                               params_dict: dict[str, str]) -> None:
   if CP.brand == 'tesla':
-    coop_steering = int(params_dict.get("TeslaCoopSteering", 0)) == 1
-    if coop_steering:
+    # Personal Model 3 policy only selects the controller mode. Keep upstream's
+    # native three-bit encoding, dashcam-only checks and Panda parameters intact.
+    forced = CP.carFingerprint == TESLA.TESLA_MODEL_3
+    stored = params_dict.get("TeslaCoopSteering", 0)
+    if forced or int(stored) == 1:
       CP_SP.flags |= TeslaFlagsSP.COOP_STEERING.value
+    mode = CoopSteeringCarController.coop_steering_status_update(CP_SP).control_type
+    carlog.info({
+      "event": "tesla_cooperative_steering_config",
+      "fingerprint": CP.carFingerprint,
+      "stored_preference": stored,
+      "forced_for_personal_model_3": forced,
+      "effective_cooperative": bool(CP_SP.flags & TeslaFlagsSP.COOP_STEERING.value),
+      "dashcam_only": CP.dashcamOnly,
+      "active_can_control_type": get_steer_ctrl_type(CP.flags, mode),
+    })
 
 
 def _initialize_tesla_mads_screen_button(CP: structs.CarParams, CP_SP: structs.CarParamsSP,

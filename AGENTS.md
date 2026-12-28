@@ -192,6 +192,101 @@ behavior, files, commit subject(s), validation and limitations, and upstream
 conflict considerations. Mark retired changes with the reason instead of
 silently removing their context.
 
+### TESLA-007 - Stage one on 2026.003.000, stock Panda
+
+- Requested on 2026-12-28 for the personal Model 3 Highland. Publish this
+  stage to `origin/release-mici` for the installed comma 4. No custom firmware
+  port is requested. This entry supersedes the older runtime and delivery notes.
+- Car initialization forces cooperative mode for the shared Model 3 fingerprint
+  even with the stored toggle off. The local toggle shows checked and locked.
+  Log `tesla_cooperative_steering_config` includes the effective command type
+  and dashcam-only state. Upstream detects either valid modern CAN marker and
+  natively packs cooperative type 2 and disabled type 0. Keep upstream's
+  dashcam-only fallback, safety flags, MADS screen input and stock LKAS guards.
+  Do not restore TESLA-002's old FSD_14 flag or firmware-string override.
+- Consolidated TESLA-001, TESLA-003 and TESLA-004. Small corrections retain
+  cooperation. A larger ordinary correction gates only `CC.latActive`, leaving
+  the upstream speed, cancel, brake, engagement and monitoring decisions intact.
+  Entry thresholds remain 1.5 Nm immediately, or 0.8 Nm with movement or angle
+  disagreement for 0.05 s. Healthy paused status with cruise is `long_only`.
+  Lateral-only MADS shows override during a pause. The lateral controller
+  tracks measured angle when inactive and the saturation check uses the final
+  permission. The upstream blinker timer runs once per control cycle.
+- Recovery uses the selected plan, `vehicleParameters` and the learned angle
+  offset. Alignment within ±1° overrides ordinary input. For modelV2 at or
+  below 0.3 m/s, modeld can echo measured curvature while inactive, so the
+  alignment shortcut is suppressed there. Timed release remains available.
+  Otherwise recover after 0.2 s of release evidence or 0.5 s of settled light
+  input. Continued firm input has no timeout. The old measured and last-applied
+  angle gates, faults, data checks and downstream limits still apply.
+  These times are eligibility thresholds, not guarantees of physical control.
+- The read-only EPAS monitor checks 100 ms freshness on pandad's boot clock
+  and translates the release interval to card's monotonic clock. Invalid or
+  stale evidence blocks recovery. The control log is `tesla_steering_pause`.
+  Raw level 3 or an inhibited high-angle-rate safety fault in a mixed CAN
+  batch latches steering off until upstream deactivation, even if a later
+  frame clears it. The helper does not manufacture cruise or engagement events.
+- TESLA-005's level-3 speed retention and automatic return are deferred.
+  Stock CarState, CarController and Panda safety stay intact. A rising level
+  3 or high-angle-rate safety fault fully disengages. Re-engage normally.
+  TESLA-006's delayed snap after level 3 is inapplicable following a full exit.
+  Preserve these cutoffs unless a later task explicitly changes policy.
+- Files relative to the project root include
+  `opendbc_repo/opendbc/sunnypilot/car/interfaces.py` and its Tesla tests,
+  `openpilot/selfdrive/controls/controlsd.py`,
+  `openpilot/sunnypilot/selfdrive/controls/controlsd_ext.py`, its
+  `lib/tesla_hands_on.py`, `lib/tesla_steering_pause.py` and three test modules,
+  and under `openpilot/selfdrive/ui/` both UI state modules, the Tesla settings
+  panel, `sunnypilot/tesla_status.py` and `tests/test_tesla_status.py`.
+  Commit subject `feat: port Model 3 steering handover with stock Panda cutoffs`.
+- Validation used a network-disabled non-root Linux ARM64 Python 3.12
+  container with a read-only root, filtered source archive and verified
+  wheels from the new release lock. No host dependency install. The new
+  release uses unittest. From the project root, with the vendored packages
+  on PYTHONPATH, all 206 tests passed with the following command.
+
+```sh
+python -m unittest -q \
+  openpilot.sunnypilot.selfdrive.controls.lib.tests.test_tesla_steering_pause \
+  openpilot.sunnypilot.selfdrive.controls.lib.tests.test_tesla_hands_on \
+  openpilot.sunnypilot.selfdrive.controls.lib.tests.test_tesla_steering_pause_integration \
+  openpilot.selfdrive.ui.tests.test_tesla_status \
+  opendbc.sunnypilot.car.tesla.tests.test_coop_steering \
+  opendbc.car.tesla.tests.test_tesla \
+  openpilot.sunnypilot.selfdrive.controls.lib.tests.test_blinker_pause_lateral \
+  openpilot.selfdrive.selfdrived.tests.test_state_machine \
+  openpilot.sunnypilot.mads.tests.test_mads_state_machine \
+  openpilot.sunnypilot.mads.tests.test_mads_steering_mode \
+  openpilot.selfdrive.controls.tests.test_latcontrol \
+  openpilot.selfdrive.controls.tests.test_longcontrol
+```
+
+- `ruff check --no-cache` passed on the 15 changed Python files with the
+  project and opendbc configurations. In `opendbc_repo/opendbc/safety/tests`,
+  `python -m unittest test_tesla -q` ran 455 with 48 skipped. The full
+  `python -m unittest discover -s . -q` ran 11,786 with 1,114 skipped.
+  Both passed. A separate headless Raylib check initialized the real Tesla
+  settings screen, checked the Model 3 lock and the Model Y fallback.
+- Additional synthetic check with the saved toggle off used real Controls
+  initialization, SubMaster updates, Tesla parser, CarEvents, StateMachine,
+  controllers, CAN packer and native safety hooks for both cruise configurations.
+  With synthetic clocks and sensor inputs at 20 m/s, each run covered 280
+  cycles including a 6° correction, firm hold, release, aligned recovery and
+  level-3 exit. All 218 stock-cruise and 238 software-cruise CAN commands were
+  accepted. Both ended disengaged after release. Safety copies agreed.
+  No route replay, real model inference, hardware timing, flashing, rollback,
+  physical UI or vehicle test was performed. Recheck the actual EPS response,
+  model choice, UI indications and cutoff behavior before relying on this port.
+- The stock signed H7 image and bootstub match the release, SHA-256
+  `be8c42c3f85eee04bd93308605b67d920eecab11cceaf9523008938aa83ff663`
+  and `e251c7a0fc8da0ae237d4550b5566da1921bdadecfd7ae8cabcb983f1f9436e9`.
+  This migration includes AGNOS 20.8-sunnypilot.1 and stock Panda updating.
+  All seven AGNOS image URLs answered HTTP 200 on HEAD. The old updater's
+  manifest link resolves. Its version/date preview may be blank because the
+  version header moved. Verify the commit in Settings → Software after boot.
+  An older custom model selection may reset. Boot or flash failures can
+  require recovery outside the updater. Do not mix the previous H7 with this host.
+
 ### TESLA-001 - Forced cooperative steering and temporary driver handover
 
 - Current exception: TESLA-005 replaces highest-hands-level full disengagement
@@ -932,3 +1027,11 @@ on hardware; its source and prebuilt binaries are unchanged.
   and local Compose override ignores. Dropped historical firmware build files
   from the active release, retaining them in the backup with the old H7 app.
   Commit subject `docs: carry personal fork history onto 2026.003.000`.
+
+- 2026-12-28: implemented TESLA-007 on the above base. Retained the
+  documented setup and installer alias and the ordinary steering handover.
+  Adapted imports, UI freshness and controller state for the openpilot 1.0
+  layout. Retired TESLA-002 and left TESLA-005/006 deferred. Upstream
+  firmware, models, OS manifest and other prebuilt artifacts remain intact.
+  Delivery is through the existing branch with an explicit lease on the
+  recorded remote tip. A device update and vehicle validation remain separate.

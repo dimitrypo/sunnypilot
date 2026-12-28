@@ -12,6 +12,7 @@ from opendbc.car.structs import car
 from opendbc.sunnypilot.car.interfaces import has_bsm
 from openpilot.common.params import Params
 from openpilot.selfdrive.ui.sunnypilot.layouts.settings.display import OnroadBrightness
+from openpilot.selfdrive.ui.sunnypilot.tesla_status import tesla_steering_paused
 from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, get_active_source
 from openpilot.sunnypilot.sunnylink.sunnylink_state import SunnylinkState
 from openpilot.system.ui.lib.application import gui_app
@@ -123,7 +124,7 @@ class UIStateSP:
     if _ui_state.sm.valid["selfdriveStateSP"]:
       mads = _ui_state.sm["selfdriveStateSP"].mads
       if mads.available:
-        return mads.enabled and mads.state != MADSState.paused
+        return mads.enabled and mads.state != MADSState.paused and not tesla_steering_paused(_ui_state)
     return _ui_state.status.value in ("engaged", "lat_only")
 
   @staticmethod
