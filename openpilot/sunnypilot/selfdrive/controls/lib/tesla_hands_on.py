@@ -7,6 +7,7 @@ from openpilot.cereal import log
 from opendbc.can import CANParser
 from opendbc.car import Bus
 from opendbc.car.tesla.values import CAR, CANBUS, DBC
+from openpilot.sunnypilot.selfdrive.controls.lib.tesla_steering_pause import TeslaSteeringPause
 
 
 class TeslaHandsOnMonitor:
@@ -14,6 +15,9 @@ class TeslaHandsOnMonitor:
   ADDRESS = 0x370
   SIGNAL = "EPAS3S_handsOnLevel"
   MAX_GAP_NANOS = 100_000_000
+  LEVEL_TWO_SNAP_DELAY_NS = 500_000_000
+  LEVEL_THREE_SNAP_DELAY_NS = 1_000_000_000
+  LEVEL_THREE_HOLD_NS = 500_000_000
 
   def __init__(self):
     self.parser = CANParser(DBC[CAR.TESLA_MODEL_3][Bus.party], [(self.MESSAGE, 100)], CANBUS.party)
@@ -21,7 +25,22 @@ class TeslaHandsOnMonitor:
     self.last_now_nanos = None
     self.zero_since_nanos = None
     self.hands_on_level = None
-    self.saw_hard_override = False
+    self.last_level_two_nanos: int | None = None
+    self.last_level_three_nanos: int | None = None
+    self.saw_level_three = False
+    self.saw_angle_rate_fault = False
+
+  @property
+  def snap_allowed(self) -> bool:
+    # Both deadlines apply. Dropping from 3 to 2 must never shorten the delay.
+    return (self.hands_on_level in (0, 1) and self.last_now_nanos is not None and
+            (self.last_level_two_nanos is None or self.last_now_nanos - self.last_level_two_nanos >= self.LEVEL_TWO_SNAP_DELAY_NS) and
+            (self.last_level_three_nanos is None or self.last_now_nanos - self.last_level_three_nanos >= self.LEVEL_THREE_SNAP_DELAY_NS))
+
+  @property
+  def post_override_hold(self) -> bool:
+    return (self.last_level_three_nanos is not None and self.last_now_nanos is not None and
+            self.last_now_nanos - self.last_level_three_nanos < self.LEVEL_THREE_HOLD_NS)
 
   def invalidate(self):
     self.zero_since_nanos = None
@@ -43,8 +62,9 @@ class TeslaHandsOnMonitor:
     A missing/stale/invalid estimate returns None, never an assumed hands-off.
     The EPS signal estimates driver input; it does not prove physical contact.
     """
-    # Preserve a hard override even if the final frame in this batch is lower.
-    self.saw_hard_override = False
+    # Preserve both events independently, even if the final frame is clear.
+    self.saw_level_three = False
+    self.saw_angle_rate_fault = False
     if now_nanos <= 0 or (self.last_now_nanos is not None and now_nanos < self.last_now_nanos):
       self.invalidate()
       return None
@@ -83,11 +103,18 @@ class TeslaHandsOnMonitor:
             else:
               epas = self.parser.vl[self.MESSAGE]
               self.hands_on_level = int(epas[self.SIGNAL])
+              if self.hands_on_level == 3:
+                self.saw_level_three = True
+                self.last_level_three_nanos = timestamp
+              elif self.hands_on_level == 2:
+                self.last_level_two_nanos = timestamp
               # Match stock CarState and Panda even if a later frame clears
               # EAC_INHIBITED / EAC_ERROR_HIGH_ANGLE_RATE_SAFETY in this batch.
-              if self.hands_on_level == 3 or (epas["EPAS3S_eacStatus"] == 0 and epas["EPAS3S_eacErrorCode"] == 9):
-                self.saw_hard_override = True
-              if self.hands_on_level != 0:
+              if epas["EPAS3S_eacStatus"] == 0 and epas["EPAS3S_eacErrorCode"] == 9:
+                self.saw_angle_rate_fault = True
+              # A brief strong input can be followed by a low-torque frame
+              # in this same batch. Do not count it toward early release.
+              if self.hands_on_level != 0 or abs(epas["EPAS3S_torsionBarTorque"]) >= TeslaSteeringPause.STRONG_TORQUE:
                 self.zero_since_nanos = None
               elif self.zero_since_nanos is None:
                 self.zero_since_nanos = timestamp

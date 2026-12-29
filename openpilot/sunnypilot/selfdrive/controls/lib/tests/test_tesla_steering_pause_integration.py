@@ -13,7 +13,7 @@ from opendbc.car import Bus
 from opendbc.car.lateral import apply_steer_angle_limits_vm, get_max_angle_delta_vm, get_max_angle_vm
 from opendbc.car.tesla.carcontroller import get_safety_CP
 from opendbc.car.tesla.interface import CarInterface
-from opendbc.car.tesla.values import CAR, CANBUS, DBC, CarControllerParams
+from opendbc.car.tesla.values import CAR, CANBUS, DBC, CarControllerParams, TeslaFlags
 from opendbc.car.vehicle_model import VehicleModel
 from openpilot.selfdrive.car.car_events import CarEvents
 from openpilot.selfdrive.controls.controlsd import Controls
@@ -43,6 +43,7 @@ class SubMasterStub(dict):
 class TestTeslaSteeringPauseIntegration(unittest.TestCase):
   def setUp(self):
     self.controls = ControlsExt.__new__(ControlsExt)
+    self.controls.CP = SimpleNamespace(flags=TeslaFlags.STEERING_PAUSE.value)
     self.controls.tesla_steering_pause = TeslaSteeringPause()
     self.controls.tesla_safety_vm = VehicleModel(get_safety_CP())
     self.controls.tesla_pause_log_time = None
@@ -167,6 +168,7 @@ class TestTeslaSteeringPauseIntegration(unittest.TestCase):
     controls = Controls.__new__(Controls)
     controls.__dict__.update(self.controls.__dict__)
     controls.CP = CarInterface.get_non_essential_params("TESLA_MODEL_3")
+    controls.CP.flags |= TeslaFlags.STEERING_PAUSE.value
     controls.CP.openpilotLongitudinalControl = True
     controls.CP_SP = SimpleNamespace(pcmCruiseSpeed=True, enableGasInterceptor=False)
     controls.CI = CarInterface
@@ -207,14 +209,18 @@ class TestTeslaSteeringPauseIntegration(unittest.TestCase):
   def enable_can_hands_monitor(self):
     self.controls.tesla_hands_on = TeslaHandsOnMonitor()
     self.controls.tesla_can_sock = object()
-    self.hands_levels = [2]
+    self.hands_levels = [1]
+    self.angle_rate_fault = False
     packer = CANPacker(DBC[CAR.TESLA_MODEL_3][Bus.party])
 
     def receive_can(sock):
       assert sock is self.controls.tesla_can_sock
       event = log.Event.new_message(valid=True, logMonoTime=self.sm.logMonoTime["carState"])
-      for msg, level in zip(event.init("can", len(self.hands_levels)), self.hands_levels, strict=True):
-        msg.address, msg.dat, msg.src = packer.make_can_msg("EPAS3S_sysStatus", CANBUS.party, {"EPAS3S_handsOnLevel": level})
+      for i, (msg, level) in enumerate(zip(event.init("can", len(self.hands_levels)), self.hands_levels, strict=True)):
+        values = {"EPAS3S_handsOnLevel": level, "EPAS3S_torsionBarTorque": -self.CS.steeringTorque}
+        if self.angle_rate_fault and i == 0:
+          values.update(EPAS3S_eacStatus=0, EPAS3S_eacErrorCode=9)
+        msg.address, msg.dat, msg.src = packer.make_can_msg("EPAS3S_sysStatus", CANBUS.party, values)
       return [event.to_bytes()]
 
     self.drain_can = self.enterContext(patch("openpilot.sunnypilot.selfdrive.controls.controlsd_ext.messaging.drain_sock_raw", side_effect=receive_can))
@@ -244,8 +250,9 @@ class TestTeslaSteeringPauseIntegration(unittest.TestCase):
     assert CC.longActive and not CC.latActive
 
   @parameterized.expand([([3],), ([3, 2],), ([3, 0],)])
-  def test_raw_eps_level_three_latches_even_before_car_state_catches_up(self, levels):
+  def test_unflagged_raw_eps_level_three_latches_even_before_car_state_catches_up(self, levels):
     controls = self.actual_controls()
+    controls.CP.flags &= ~TeslaFlags.STEERING_PAUSE.value
     self.CS.steeringAngleDeg = 0.0
     assert self.state_control_step()[0].latActive
     self.hands_levels = levels
@@ -261,6 +268,119 @@ class TestTeslaSteeringPauseIntegration(unittest.TestCase):
     assert not (CC.enabled or CC.latActive or CC.longActive)
     self.ss.active = self.ss.enabled = True
     assert self.state_control_step()[0].latActive
+
+  @parameterized.expand([([3],), ([3, 2],), ([3, 0],)])
+  def test_level_three_pauses_only_steering_and_early_release_returns_it(self, levels):
+    controls = self.actual_controls()
+    self.CS.steeringAngleDeg = self.CS.steeringTorque = 0.0
+    assert self.state_control_step()[0].latActive
+    self.hands_levels = levels
+    for _ in range(120):
+      CC, lateral_log = self.state_control_step()
+      assert CC.enabled and CC.longActive and not CC.latActive and not lateral_log.active
+      assert not controls.tesla_steering_pause.hard_disengaged
+    self.hands_levels = [0]
+    self.CS.steeringTorque = 1.0
+    self.CS.steeringRateDeg = 15.0
+    for _ in range(20):
+      assert not self.state_control_step()[0].latActive
+    CC, _ = self.state_control_step()
+    assert CC.enabled and CC.longActive and CC.latActive
+    assert controls.tesla_steering_pause.reason == "released_eps"
+
+  @parameterized.expand([1, 2])
+  def test_low_torque_alone_must_wait_for_half_second_but_timers_run_concurrently(self, level):
+    self.CS.steeringAngleDeg = self.CS.steeringTorque = 0.0
+    self.hands_levels = [3]
+    assert not self.step()
+    self.hands_levels = [level]
+    for _ in range(49):
+      assert not self.step()
+    assert self.controls.tesla_steering_pause.reason == "post_override_hold"
+    assert self.step()
+    assert self.controls.tesla_steering_pause.reason == "released"
+
+  def test_settled_light_recovery_runs_during_hold(self):
+    self.CS.steeringAngleDeg = 0.0
+    self.CS.steeringTorque = 0.5
+    self.hands_levels = [3]
+    assert not self.step()
+    self.hands_levels = [1]
+    for _ in range(50):
+      assert not self.step()
+    assert self.step()
+    assert self.controls.tesla_steering_pause.reason == "light"
+
+  def test_level_two_disables_snap_without_forcing_a_pause_or_blocking_release(self):
+    self.CS.steeringAngleDeg = 0.0
+    self.CS.steeringTorque = 0.5
+    self.hands_levels = [2]
+    assert self.step()
+    self.CS.steeringTorque = 2.0
+    for _ in range(120):
+      assert not self.step()
+    self.CS.steeringTorque = 0.1
+    self.assert_release_delay()
+    assert self.controls.tesla_steering_pause.reason == "released"
+
+  @parameterized.expand([(2, 0, 50), (3, 0, 100), (3, 10, 90), (3, 80, 50)])
+  def test_aligned_strong_input_obeys_both_snap_deadlines(self, initial, extra_twos, ticks_to_snap):
+    self.CS.steeringAngleDeg = 0.0
+    self.CS.steeringTorque = 2.0
+    self.CS.steeringRateDeg = 30.0
+    assert self.step()
+    self.hands_levels = [initial]
+    assert not self.step()
+    self.hands_levels = [2]
+    for _ in range(extra_twos):
+      assert not self.step()
+    self.hands_levels = [1]
+    for _ in range(ticks_to_snap - 1):
+      assert not self.step()
+    assert self.step()
+    assert self.controls.tesla_steering_pause.reason == "aligned"
+
+  def test_level_three_after_early_release_restarts_minimum_pause(self):
+    self.hands_levels = [3]
+    assert not self.step()
+    self.hands_levels = [0]
+    self.assert_release_delay()
+    self.hands_levels = [3, 1]
+    assert not self.step()
+    self.hands_levels = [1]
+    for _ in range(49):
+      assert not self.step()
+    assert self.step()
+
+  def test_mads_only_requires_fresh_uninterrupted_early_release(self):
+    self.mads.available = self.mads.active = True
+    self.ss.enabled = self.ss.active = False
+    self.CS.steeringAngleDeg = 0.0
+    self.hands_levels = [3]
+    assert not self.step()
+    self.hands_levels = [0]
+    for _ in range(18):
+      assert not self.step()
+    self.hands_levels = [0, 1, 0]
+    assert not self.step()
+    self.hands_levels = [0]
+    for _ in range(19):
+      assert not self.step()
+    assert self.step()
+    assert not self.ss.active and not self.ss.enabled
+    self.hands_levels = [1]
+    assert not self.step()  # restored input still within the 0.5 s hold
+
+  def test_mixed_angle_rate_fault_and_level_three_requires_full_disengagement(self):
+    self.CS.steeringAngleDeg = 0.0
+    self.hands_levels = [3, 0]
+    self.angle_rate_fault = True
+    assert not self.step()
+    assert self.controls.tesla_steering_pause.hard_disengaged
+    self.hands_levels = [0]
+    self.angle_rate_fault = False
+    for _ in range(150):
+      assert not self.step()
 
   def test_missing_epas_prevents_aligned_steering(self):
     self.actual_controls()

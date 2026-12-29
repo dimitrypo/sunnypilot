@@ -15,8 +15,8 @@ class TestTeslaHandsOnMonitor(unittest.TestCase):
     self.packer = CANPacker(DBC[CAR.TESLA_MODEL_3][Bus.party])
     self.now = 10_000_000_000
 
-  def frame(self, level=0, *, bus=CANBUS.party):
-    return self.packer.make_can_msg("EPAS3S_sysStatus", bus, {"EPAS3S_handsOnLevel": level})
+  def frame(self, level=0, *, bus=CANBUS.party, torque=0):
+    return self.packer.make_can_msg("EPAS3S_sysStatus", bus, {"EPAS3S_handsOnLevel": level, "EPAS3S_torsionBarTorque": torque})
 
   def message(self, level=0, *, timestamp=None, valid=True, frames=None, bus=CANBUS.party):
     event = log.Event.new_message(valid=valid, logMonoTime=self.now if timestamp is None else timestamp)
@@ -45,6 +45,13 @@ class TestTeslaHandsOnMonitor(unittest.TestCase):
     assert self.step() is not None
     assert self.step(level) is None
     self.assertAlmostEqual(self.step(), self.now * 1e-9)
+
+  @parameterized.expand([-1.5, 1.5, 20.44, 20.45])
+  def test_strong_or_missing_torque_interrupts_zero_in_same_batch(self, torque):
+    prior = self.step()
+    assert self.step(frames=[self.frame(torque=1.49), self.frame(torque=-1.49)]) == prior
+    start = self.step(frames=[self.frame(torque=torque), self.frame()])
+    self.assertAlmostEqual(start, self.now * 1e-9)
 
   @parameterized.expand([1, CANBUS.autopilot_party, 128])
   def test_other_buses_cannot_establish_release(self, bus):
@@ -161,22 +168,27 @@ class TestTeslaHandsOnMonitor(unittest.TestCase):
   def test_observes_intermediate_level_three_in_batch(self):
     self.step(frames=[self.frame(3), self.frame(2)])
     assert self.monitor.hands_on_level == 2
-    assert self.monitor.saw_hard_override
+    assert self.monitor.saw_level_three
+    assert not self.monitor.saw_angle_rate_fault
+    assert self.monitor.last_level_two_nanos == self.monitor.last_level_three_nanos == self.now
     self.step(1)
-    assert not self.monitor.saw_hard_override
+    assert not self.monitor.saw_level_three
     self.now += 20_000_000
     self.monitor.update([self.message(3, timestamp=self.now - 10_000_000), self.message(0)], self.now)
     assert self.monitor.hands_on_level == 0
-    assert self.monitor.saw_hard_override
+    assert self.monitor.saw_level_three
+    assert self.monitor.last_level_three_nanos == self.now - 10_000_000
+    assert self.monitor.post_override_hold and not self.monitor.snap_allowed
 
   def test_unvalidated_level_three_does_not_count_as_override(self):
     self.step(3, bus=CANBUS.autopilot_party)
-    assert not self.monitor.saw_hard_override
+    assert not self.monitor.saw_level_three
     self.step(3, valid=False)
-    assert not self.monitor.saw_hard_override
+    assert not self.monitor.saw_level_three
     address, data, bus = self.frame(3)
     self.step(frames=[(address, data[:-1] + bytes([data[-1] ^ 0xFF]), bus)])
-    assert not self.monitor.saw_hard_override
+    assert not self.monitor.saw_level_three
+    assert self.monitor.last_level_three_nanos is None
 
   def test_inhibited_angle_rate_error_survives_a_clear_in_the_same_batch(self):
     for status, error, expected in ((0, 9, True), (1, 9, False), (0, 0, False)):
@@ -186,7 +198,64 @@ class TestTeslaHandsOnMonitor(unittest.TestCase):
       })
       self.step(frames=[frame, self.frame(0)])
       assert self.monitor.hands_on_level == 0
-      assert self.monitor.saw_hard_override == expected
+      assert self.monitor.saw_angle_rate_fault == expected
+
+  @parameterized.expand([(2, 0), (2, 1), (3, 0), (3, 1)])
+  def test_snap_deadlines_start_at_last_frame_of_each_level(self, high, low):
+    assert not self.monitor.snap_allowed
+    self.step(low)
+    assert self.monitor.snap_allowed
+    for _ in range(110):
+      self.step(high)
+      assert not self.monitor.snap_allowed
+    for _ in range(49):
+      self.step(low)
+      assert not self.monitor.snap_allowed
+      assert self.monitor.post_override_hold == (high == 3)
+    self.step(low, elapsed=9_999_999)
+    assert not self.monitor.snap_allowed
+    self.step(low, elapsed=1)
+    assert not self.monitor.post_override_hold
+    assert self.monitor.snap_allowed == (high == 2)
+    if high == 3:
+      for _ in range(49):
+        self.step(low)
+        assert not self.monitor.snap_allowed
+      self.step(low, elapsed=9_999_999)
+      assert not self.monitor.snap_allowed
+      self.step(low, elapsed=1)
+      assert self.monitor.snap_allowed
+    self.monitor.update([], self.now + 100_000_001)
+    assert not self.monitor.snap_allowed
+
+  def test_mixed_level_two_refreshes_its_deadline_without_erasing_level_three(self):
+    self.step(3)
+    first = self.now
+    self.step(frames=[self.frame(2), self.frame(0)])
+    assert self.monitor.last_level_three_nanos == first
+    assert self.monitor.last_level_two_nanos == self.now
+    for _ in range(60):
+      self.step(1)
+      assert not self.monitor.snap_allowed
+    self.step(frames=[self.frame(2), self.frame(1)])
+    for _ in range(49):
+      self.step(1)
+      assert not self.monitor.snap_allowed
+    self.step(1)
+    assert self.monitor.snap_allowed
+
+  def test_stale_and_invalid_messages_cannot_erase_or_extend_cooldowns(self):
+    self.step(3)
+    first = self.now
+    self.step(2)
+    second = self.now
+    self.step(3, valid=False)
+    self.step(2, bus=CANBUS.autopilot_party)
+    self.step(3, elapsed=120_000_000, timestamp=second + 1)
+    assert self.monitor.last_level_three_nanos == first
+    assert self.monitor.last_level_two_nanos == second
+    self.step(1)
+    assert self.monitor.post_override_hold and not self.monitor.snap_allowed
 
   def test_suspend_offset_does_not_make_fresh_can_look_like_future_data(self):
     with patch("time.clock_gettime_ns", return_value=self.now), patch("time.monotonic_ns", return_value=self.now - 4_000_000_000):

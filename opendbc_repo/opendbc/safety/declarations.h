@@ -340,6 +340,13 @@ typedef struct {
   uint32_t hyundai_acc_main_on_mismatches;
 
   bool tesla_stock_aeb;
+  // EPAS evidence for the Model 3 steering handover, local to each safety copy.
+  bool tesla_epas_ready;
+  bool tesla_override_hold;
+  bool tesla_release_candidate;
+  uint32_t tesla_epas_ts;
+  uint32_t tesla_override_ts;
+  uint32_t tesla_zero_since;
   // Only rising edges while controls are not allowed are considered for these systems:
   // TODO: Only LKAS (non-emergency) is currently supported since we've only seen it
   bool tesla_stock_lkas;
@@ -429,6 +436,7 @@ typedef struct {
   bool subaru_stop_and_go;
 
   bool tesla_fsd_14;
+  bool tesla_steering_pause;
   uint8_t tesla_mads_screen_button_fingers;  // touch points for a MADS button press, 0 = disabled
 } SafetySetup;
 

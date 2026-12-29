@@ -52,6 +52,12 @@ class CarInterface(CarInterfaceBase):
     ret.dashcamOnly = (candidate in (CAR.TESLA_MODEL_X,) or  # dashcam only, pending find invalidLkasSetting signal
                        (not das_steering_3_bit and not docs))  # the car's software needs to be updated
 
+    # Keep the personal handover policy paired with its Panda steering inhibit.
+    # The MADS screen button uses the separate sunnypilot safety parameter.
+    if candidate == CAR.TESLA_MODEL_3 and das_steering_3_bit:
+      ret.flags |= TeslaFlags.STEERING_PAUSE.value
+      ret.safetyConfigs[0].safetyParam |= TeslaSafetyFlags.STEERING_PAUSE.value
+
     return ret
 
   @staticmethod

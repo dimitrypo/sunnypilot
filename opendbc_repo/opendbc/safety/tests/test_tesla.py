@@ -417,6 +417,183 @@ class TestTeslaFSD14LongitudinalSafety(TestTeslaLongitudinalSafety):
   SAFETY_PARAM = TeslaSafetyFlags.LONG_CONTROL | TeslaSafetyFlags.FSD_14
 
 
+class TestTeslaSteeringPause(unittest.TestCase):
+  """Exercise the opt-in policy with explicit EPAS timestamps on the real safety hooks."""
+  LONGITUDINAL = False
+
+  def setUp(self):
+    self.car = TestTeslaLongitudinalSafety() if self.LONGITUDINAL else TestTeslaStockSafety()
+    self.param = self.car.SAFETY_PARAM | TeslaSafetyFlags.STEERING_PAUSE
+    self.car.SAFETY_PARAM = self.param
+    self.car.setUp()
+    self.addCleanup(self.car.tearDown)  # includes the byte comparison of both safety copies
+    self.safety = self.car.safety
+    self.assertTrue(self.car._rx(self.car._pcm_status_msg(True)))
+    self.assertTrue(self.safety.get_controls_allowed())
+
+  def epas(self, us, level, angle=0, status=1, error=0, torque=0):
+    self.safety.set_timer(us & 0xFFFFFFFF)
+    values = {"EPAS3S_internalSAS": angle, "EPAS3S_handsOnLevel": level, "EPAS3S_torsionBarTorque": torque,
+              "EPAS3S_eacStatus": status, "EPAS3S_eacErrorCode": error}
+    self.assertTrue(self.car._rx(self.car.packer.make_can_msg_safety("EPAS3S_sysStatus", 0, values)))
+
+  def steer(self, mode=2, angle=0):
+    return self.car._tx(self.car._angle_cmd_msg(angle, mode, increment_timer=False))
+
+  def test_pause_requires_fresh_evidence_after_start_and_reinit(self):
+    self.assertFalse(self.steer())
+    self.epas(0, 1)
+    self.assertTrue(self.steer())
+    self.safety.set_safety_hooks(CarParams.SafetyModel.tesla, self.param)
+    self.assertTrue(self.car._rx(self.car._pcm_status_msg(True)))
+    self.assertFalse(self.steer())
+    self.epas(10000, 2)
+    self.assertTrue(self.steer())
+    self.safety.set_safety_hooks(CarParams.SafetyModel.tesla, self.param & ~TeslaSafetyFlags.STEERING_PAUSE)
+    self.assertTrue(self.car._rx(self.car._pcm_status_msg(True)))
+    self.epas(20000, 3)
+    self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_level_three_blocks_active_commands_without_poisoning_angle_history(self):
+    self.epas(0, 0)
+    self.assertTrue(self.steer())
+    for us in range(10000, 1000001, 10000):
+      self.epas(us, 3, angle=30)
+      for mode in (1, 2):
+        last_angle = self.safety.safety_a.state.desired_angle_last
+        self.assertFalse(self.steer(mode, 0.1))
+        self.assertEqual(self.safety.safety_a.state.desired_angle_last, last_angle)
+      self.assertTrue(self.steer(0, 30))
+    self.assertFalse(self.steer(0, 0))
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.assertFalse(self.safety.get_steering_disengage_prev())
+    self.assertTrue(self.car._tx(self.car._long_control_msg(10, acc_state=self.car.acc_states["ACC_CANCEL_GENERIC_SILENT"])))
+    self.assertEqual(self.car._tx(self.car._accel_msg(0.5)), self.LONGITUDINAL)
+    self.assertFalse(self.car._tx(self.car._accel_msg(2.5)))
+
+  def test_hold_restarts_on_each_three_and_survives_timer_wrap(self):
+    start = 2 ** 32 - 200000
+    self.epas(start, 3)
+    self.epas(start + 100000, 3)
+    for dt in (100000, 200000, 300000, 400000, 499999):
+      self.epas(start + 100000 + dt, 2)
+      self.assertFalse(self.steer())
+    self.epas(start + 600000, 2)
+    self.assertTrue(self.steer())
+    self.assertTrue(self.safety.get_controls_allowed())
+
+  def test_early_return_requires_uninterrupted_level_zero(self):
+    self.epas(0, 3)
+    self.epas(0, 0)  # a queued enabled command after a mixed batch must still fail
+    self.assertFalse(self.steer())
+    self.epas(90000, 0)
+    self.epas(100000, 1)
+    self.epas(110000, 0)
+    self.epas(210000, 0)
+    self.epas(309999, 0)
+    self.assertFalse(self.steer())
+    self.epas(310000, 0)
+    self.assertTrue(self.steer())
+    self.epas(320000, 1)
+    self.assertFalse(self.steer())
+
+  def test_early_return_requires_low_torque_in_every_frame(self):
+    for i, torque in enumerate((-1.5, 1.5, 20.44, 20.45)):
+      start = i * 1000000
+      self.epas(start, 3)
+      self.epas(start + 10000, 0)
+      self.epas(start + 110000, 0, torque=torque)
+      self.epas(start + 110000, 0, torque=-1.49)
+      self.epas(start + 210000, 0, torque=1.49)
+      self.assertFalse(self.steer())
+      self.epas(start + 310000, 0)
+      self.assertTrue(self.steer())
+
+  def test_gap_resets_early_return_and_stale_data_blocks_mads(self):
+    self.safety.set_controls_allowed(False)
+    self.safety.set_controls_allowed_lateral(True)
+    self.epas(0, 3)
+    self.epas(10000, 0)
+    self.epas(110001, 0)
+    self.epas(210001, 0)
+    self.assertFalse(self.steer())
+    self.epas(310001, 0)
+    self.assertTrue(self.steer())
+    self.safety.set_timer(410001)
+    self.assertTrue(self.steer())
+    self.safety.set_timer(410002)
+    self.assertFalse(self.steer())
+    self.assertTrue(self.steer(0))
+    self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_bad_checksum_cannot_clear_override(self):
+    self.epas(0, 3)
+    frame = self.car._angle_meas_msg(0)
+    frame.data[7] ^= 0xFF
+    self.assertFalse(self.car._rx(frame))
+    self.safety.set_controls_allowed_lateral(True)
+    self.assertFalse(self.steer())
+    self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_high_angle_rate_fault_still_cancels_both(self):
+    self.safety.set_mads_params(True, True, False)
+    self.safety.set_controls_allowed_lateral(True)
+    self.epas(0, 3)
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
+    self.epas(10000, 3, status=0, error=9)
+    self.assertTrue(self.safety.get_steering_disengage_prev())
+    self.assertFalse(self.safety.get_controls_allowed())
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
+    self.epas(600000, 0)
+    self.assertFalse(self.safety.get_controls_allowed())
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
+    self.assertFalse(self.steer())
+    self.assertFalse(self.car._tx(self.car._accel_msg(0.5)))
+
+  def test_lateral_request_cannot_steer_into_held_safety_fault(self):
+    self.epas(10000, 0, status=0, error=9)
+    self.safety.set_controls_allowed_lateral(True)
+    self.assertFalse(self.steer())
+
+  def test_vehicle_bus_and_mads_brake_policy_remain_independent(self):
+    sp = TeslaSafetyFlagsSP.HAS_VEHICLE_BUS | TeslaSafetyFlagsSP.MADS_SCREEN_BUTTON_5_FINGER
+    self.safety.set_current_safety_param_sp(sp)
+    self.safety.set_safety_hooks(CarParams.SafetyModel.tesla, self.param)
+    self.safety.set_mads_params(True, True, False)
+    self.assertTrue(self.car._rx(self.car._pcm_status_msg(True)))
+    self.epas(10000, 3)
+    self.assertEqual(self.safety.safety_a.setup.tesla_mads_screen_button_fingers, 5)
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.assertFalse(self.steer())
+    self.assertTrue(self.car._rx(self.car._user_brake_msg(True)))
+    self.assertTrue(self.car._rx(self.car._user_brake_msg(False)))
+    self.epas(600000, 0)
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
+    self.assertFalse(self.safety.get_controls_allowed())
+    self.assertFalse(self.steer())
+
+  def test_brake_and_cruise_cancel_do_not_auto_resume(self):
+    for start, brake in ((0, True), (1000000, False)):
+      self.assertTrue(self.car._rx(self.car._pcm_status_msg(False)))
+      self.assertTrue(self.car._rx(self.car._pcm_status_msg(True)))
+      self.epas(start, 3)
+      self.assertTrue(self.safety.get_controls_allowed())
+      if brake:
+        self.assertTrue(self.car._rx(self.car._user_brake_msg(True)))
+        self.assertTrue(self.car._rx(self.car._user_brake_msg(False)))
+      else:
+        self.assertTrue(self.car._rx(self.car._pcm_status_msg(False)))
+      self.epas(start + 600000, 0)
+      self.assertFalse(self.safety.get_controls_allowed())
+      self.assertFalse(self.steer())
+
+
+class TestTeslaLongitudinalSteeringPause(TestTeslaSteeringPause):
+  LONGITUDINAL = True
+
+
 class TestTeslaIgnition(common.CanIgnitionSafetyTest):
   DBC = TESLA_DBC
   IGNITION_VALUES = range(4)

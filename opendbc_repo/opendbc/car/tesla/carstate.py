@@ -63,10 +63,15 @@ class CarState(CarStateBase, CarStateExt):
     ret.steerFaultPermanent = eac_status == "EAC_FAULT"
     ret.steerFaultTemporary = eac_status == "EAC_INHIBITED"
 
-    # FSD disengages using union of handsOnLevel (slow overrides) and high angle rate faults (fast overrides, high speed)
+    # The personal policy yields steering at level 3. A high-angle-rate safety fault still disengages.
+    pause_enabled = bool(self.CP.flags & TeslaFlags.STEERING_PAUSE)
     eac_error_code = self.can_define.dv["EPAS3S_sysStatus"]["EPAS3S_eacErrorCode"].get(int(epas_status["EPAS3S_eacErrorCode"]), None)
-    ret.steeringDisengage = self.hands_on_level >= 3 or (eac_status == "EAC_INHIBITED" and
-                                                         eac_error_code == "EAC_ERROR_HIGH_ANGLE_RATE_SAFETY")
+    rate_fault = eac_status == "EAC_INHIBITED" and eac_error_code == "EAC_ERROR_HIGH_ANGLE_RATE_SAFETY"
+    if pause_enabled:
+      # Preserve a transient inhibited/rate-fault pair even if a later EPAS frame in this batch clears it.
+      epas_batch = cp_party.vl_all["EPAS3S_sysStatus"]
+      rate_fault = rate_fault or (0, 9) in zip(epas_batch["EPAS3S_eacStatus"], epas_batch["EPAS3S_eacErrorCode"], strict=True)
+    ret.steeringDisengage = rate_fault or (self.hands_on_level >= 3 and not pause_enabled)
 
     # Cruise state
     cruise_state = self.can_define.dv["DI_state"]["DI_cruiseState"].get(int(cp_party.vl["DI_state"]["DI_cruiseState"]), None)

@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-from opendbc.can import CANPacker
+from opendbc.can import CANPacker, CANParser
 from opendbc.car import Bus, gen_empty_fingerprint, structs
 from opendbc.car.tesla.interface import CarInterface
 from opendbc.car.tesla.values import CAR, CANBUS, DBC, TeslaFlags, TeslaSafetyFlags
@@ -27,7 +27,7 @@ class TestPersonalCooperativeSteering(unittest.TestCase):
         setup_interfaces(CarInterface, CP, CP_SP, [saved, {"TeslaMadsScreenButton": str(MadsScreenButtonType.FIVE_FINGER)}])
         self.assertEqual(CP_SP.flags, TeslaFlagsSP.HAS_VEHICLE_BUS | TeslaFlagsSP.COOP_STEERING | TeslaFlagsSP.MADS_SCREEN_BUTTON_5_FINGER)
         self.assertEqual(CP_SP.safetyParam, TeslaSafetyFlagsSP.HAS_VEHICLE_BUS | TeslaSafetyFlagsSP.MADS_SCREEN_BUTTON_5_FINGER)
-        self.assertEqual(CP.safetyConfigs[0].safetyParam, 0)
+        self.assertEqual(CP.safetyConfigs[0].safetyParam, TeslaSafetyFlags.STEERING_PAUSE)
 
   def test_other_teslas_retain_saved_toggle(self):
     for platform in (CAR.TESLA_MODEL_Y, CAR.TESLA_MODEL_X):
@@ -36,6 +36,8 @@ class TestPersonalCooperativeSteering(unittest.TestCase):
           CP, CP_SP = self.params(platform)
           _initialize_coop_steering(CP, CP_SP, {"TeslaCoopSteering": str(int(enabled))})
           self.assertEqual(bool(CP_SP.flags & TeslaFlagsSP.COOP_STEERING), enabled)
+          self.assertFalse(CP.flags & TeslaFlags.STEERING_PAUSE)
+          self.assertFalse(CP.safetyConfigs[0].safetyParam & TeslaSafetyFlags.STEERING_PAUSE)
 
   def test_other_brands_unchanged(self):
     CP = structs.CarParams.new_message(brand="mock", carFingerprint="MOCK")
@@ -63,6 +65,8 @@ class TestPersonalCooperativeSteering(unittest.TestCase):
         CP, CP_SP = self.params(markers=markers)
         setup_interfaces(CarInterface, CP, CP_SP, [{"TeslaCoopSteering": "1"}])
         self.assertTrue(CP.dashcamOnly)
+        self.assertFalse(CP.flags & TeslaFlags.STEERING_PAUSE)
+        self.assertFalse(CP.safetyConfigs[0].safetyParam & TeslaSafetyFlags.STEERING_PAUSE)
 
   def test_native_three_bit_steering_and_level_three_inhibit(self):
     for marker in ((CANBUS.autopilot_party, 0x489), (CANBUS.party, 0x054)):
@@ -71,9 +75,10 @@ class TestPersonalCooperativeSteering(unittest.TestCase):
           CP, CP_SP = self.params(markers=(marker,), alpha_long=alpha_long)
           setup_interfaces(CarInterface, CP, CP_SP, [{"TeslaCoopSteering": "0"}])
           self.assertFalse(CP.dashcamOnly)
-          self.assertFalse(CP.flags & TeslaFlags.FSD_14)
+          self.assertEqual(CP.flags, TeslaFlags.STEERING_PAUSE)
           self.assertEqual(CP.openpilotLongitudinalControl, alpha_long)
-          self.assertEqual(CP.safetyConfigs[0].safetyParam, TeslaSafetyFlags.LONG_CONTROL if alpha_long else 0)
+          expected = TeslaSafetyFlags.STEERING_PAUSE | (TeslaSafetyFlags.LONG_CONTROL if alpha_long else 0)
+          self.assertEqual(CP.safetyConfigs[0].safetyParam, expected)
           self.assertEqual(CP_SP.safetyParam, 0)
           ci = CarInterface(CP, CP_SP)
           for active, level, expected_type in ((True, 1, 2), (False, 1, 0), (True, 2, 2), (True, 3, 0)):
@@ -84,25 +89,78 @@ class TestPersonalCooperativeSteering(unittest.TestCase):
             self.assertEqual([data[2] >> 5 for data in steering], [expected_type])
             ci.apply(cc.as_reader(), structs.CarControlSP())  # 50 Hz steering, 100 Hz controller
 
-  def test_eps_level_three_and_high_angle_rate_fault_still_disengage(self):
+  @staticmethod
+  def epas(packer, level, status=1, error=0):
+    return packer.make_can_msg("EPAS3S_sysStatus", CANBUS.party, {
+      "EPAS3S_handsOnLevel": level,
+      "EPAS3S_eacStatus": status,
+      "EPAS3S_eacErrorCode": error,
+    })
+
+  def test_level_three_pauses_only_on_flagged_model_3_and_rate_fault_always_disengages(self):
+    for candidate, markers, pause in ((CAR.TESLA_MODEL_3, ((CANBUS.party, 0x054),), True),
+                                      (CAR.TESLA_MODEL_3, (), False),
+                                      (CAR.TESLA_MODEL_Y, ((CANBUS.party, 0x054),), False),
+                                      (CAR.TESLA_MODEL_X, ((CANBUS.party, 0x054),), False)):
+      CP, CP_SP = self.params(candidate, markers=markers)
+      setup_interfaces(CarInterface, CP, CP_SP)
+      ci = CarInterface(CP, CP_SP)
+      packer = CANPacker(DBC[CP.carFingerprint][Bus.party])
+      ci.CS.update(ci.can_parsers)  # register lazy parser messages
+      samples = [(level, 1, 0) for level in (0, 1, 2, 3, 3, 2, 0)]
+      samples += [(level, 0, 9) for level in range(4)] + [(3, 0, 3), (3, 3, 4)]
+      for i, (level, status, error) in enumerate(samples, 1):
+        with self.subTest(candidate=candidate, pause=pause, level=level, status=status, error=error):
+          frames = [self.epas(packer, level, status, error),
+                    packer.make_can_msg("DI_state", CANBUS.party, {"DI_cruiseState": 2}),
+                    packer.make_can_msg("ESP_status", CANBUS.party, {"ESP_driverBrakeApply": 2})]
+          self.assertIn(0x370, ci.can_parsers[Bus.party].update([(i * 10_000_000, frames)]))
+          state, _ = ci.CS.update(ci.can_parsers)
+          self.assertEqual(ci.CS.hands_on_level, level)
+          self.assertEqual(state.steeringDisengage, (level == 3 and not pause) or (status == 0 and error == 9))
+          self.assertEqual(state.steerFaultTemporary, status == 0)
+          self.assertEqual(state.steerFaultPermanent, status == 3)
+          self.assertTrue(state.cruiseState.enabled)
+          self.assertTrue(state.brakePressed)
+
+  def test_high_angle_rate_fault_is_paired_per_frame_across_a_batch(self):
     CP, CP_SP = self.params()
-    setup_interfaces(CarInterface, CP, CP_SP)
     ci = CarInterface(CP, CP_SP)
     packer = CANPacker(DBC[CP.carFingerprint][Bus.party])
-    ci.CS.update(ci.can_parsers)  # register lazy parser messages
-    # EAC_AVAILABLE, then EAC_INHIBITED with a high-angle-rate safety fault (9).
-    for i, (level, status, error) in enumerate(((0, 1, 0), (1, 1, 0), (2, 1, 0), (3, 1, 0), (0, 0, 9), (2, 0, 9)), 1):
-      with self.subTest(level=level, status=status, error=error):
-        frame = packer.make_can_msg("EPAS3S_sysStatus", CANBUS.party, {
-          "EPAS3S_handsOnLevel": level,
-          "EPAS3S_eacStatus": status,
-          "EPAS3S_eacErrorCode": error,
-        })
-        self.assertIn(0x370, ci.can_parsers[Bus.party].update([(i * 10_000_000, [frame])]))
-        state, _ = ci.CS.update(ci.can_parsers)
-        self.assertEqual(ci.CS.hands_on_level, level)
-        self.assertEqual(state.steeringDisengage, level == 3 or error == 9)
-        self.assertEqual(state.steerFaultTemporary, status == 0)
+    ci.CS.update(ci.can_parsers)
+    for i, (first, last, expected) in enumerate((((0, 9), (1, 0), True), ((0, 3), (1, 9), False), ((1, 0), (1, 0), False)), 1):
+      frames = [self.epas(packer, 3, *first), self.epas(packer, 0, *last)]
+      self.assertIn(0x370, ci.can_parsers[Bus.party].update([(i * 10_000_000, frames)]))
+      state, _ = ci.CS.update(ci.can_parsers)
+      self.assertEqual(state.steeringDisengage, expected)
+      self.assertFalse(state.steerFaultTemporary)
+
+  def test_controller_level_three_inhibits_steering_and_respects_cancel(self):
+    for alpha_long in (False, True):
+      for cancel in (False, True):
+        with self.subTest(alpha_long=alpha_long, cancel=cancel):
+          CP, CP_SP = self.params(alpha_long=alpha_long)
+          setup_interfaces(CarInterface, CP, CP_SP)
+          ci = CarInterface(CP, CP_SP)
+          ci.CS.hands_on_level = 3
+          ci.CS.das_control = {"DAS_controlCounter": 2}
+          ci.CS.out.steeringAngleDeg = 12.
+          ci.CS.out.vEgo = ci.CS.out.vEgoRaw = 10.
+          cc = structs.CarControl.new_message(enabled=True, latActive=True, longActive=alpha_long)
+          cc.actuators.steeringAngleDeg = 10.
+          cc.actuators.accel = 0.5
+          cc.cruiseControl.cancel = cancel
+          actuators, frames = ci.apply(cc.as_reader(), structs.CarControlSP())
+          receiver = CANParser(DBC[CP.carFingerprint][Bus.party], [("DAS_steeringControl", 50), ("DAS_control", 25)], CANBUS.party)
+          updated = receiver.update([(10_000_000, frames)])
+          self.assertIn(0x488, updated)
+          self.assertEqual(receiver.vl["DAS_steeringControl"]["DAS_steeringControlType"], 0)
+          self.assertAlmostEqual(actuators.steeringAngleDeg, 12.)
+          self.assertEqual(0x2B9 in updated, alpha_long or cancel)
+          if alpha_long or cancel:
+            self.assertEqual(receiver.vl["DAS_control"]["DAS_accState"], 13 if cancel else 4)
+          if alpha_long and not cancel:
+            self.assertAlmostEqual(receiver.vl["DAS_control"]["DAS_accelMin"], 0.5, delta=0.04)
 
   def test_stock_lkas_and_autosteer_lockout(self):
     CP, CP_SP = self.params()

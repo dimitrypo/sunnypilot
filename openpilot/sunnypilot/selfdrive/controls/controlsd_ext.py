@@ -13,7 +13,7 @@ from openpilot.cereal import log, custom
 from opendbc.car import structs
 from opendbc.car.lateral import get_max_angle_vm
 from opendbc.car.tesla.carcontroller import get_safety_CP
-from opendbc.car.tesla.values import CAR as TESLA, CarControllerParams
+from opendbc.car.tesla.values import CAR as TESLA, CarControllerParams, TeslaFlags
 from opendbc.car.vehicle_model import VehicleModel
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
@@ -90,14 +90,17 @@ class ControlsExt(ModelStateBase):
     lp = sm['vehicleParameters']
     hands_on_zero_since = self.tesla_hands_on.read(messaging.drain_sock_raw(self.tesla_can_sock))
     hands_on_level = self.tesla_hands_on.hands_on_level
-    driver_override = hands_on_level == 3 or self.tesla_hands_on.saw_hard_override
+    pause_enabled = bool(self.CP.flags & TeslaFlags.STEERING_PAUSE)
+    level_three = hands_on_level == 3 or self.tesla_hands_on.saw_level_three
+    hard_override = self.tesla_hands_on.saw_angle_rate_fault or (level_three and not pause_enabled)
+    post_override_hold = pause_enabled and self.tesla_hands_on.post_override_hold
     # Use the live planner target, NOT the actuator output/current curvature that
     # deliberately tracks the measured wheel angle while lateral control is off.
     target_angle = math.degrees(self.VM.get_steer_from_curvature(-planned_curvature, CS.vEgo, lp.roll)) + lp.angleOffsetDeg
     plan_service = 'lateralManeuverPlan' if sm.valid['lateralManeuverPlan'] else 'modelV2'
     # At a crawl modeld reuses the measured curvature when lateral control is
     # inactive. That echo is not evidence that the driver's angle matches a plan.
-    snap_allowed = plan_service == 'lateralManeuverPlan' or CS.vEgo > 0.3
+    snap_allowed = (plan_service == 'lateralManeuverPlan' or CS.vEgo > 0.3) and (not pause_enabled or self.tesla_hands_on.snap_allowed)
     valid = sm.all_checks(['carState', 'vehicleParameters', plan_service]) and math.isfinite(CS.vEgoRaw)
     # Missing CAN evidence cannot clear an EPS override or establish re-entry.
     valid = valid and hands_on_level is not None
@@ -123,7 +126,7 @@ class ControlsExt(ModelStateBase):
       CS, requested_active=self.get_lat_requested(sm), target_angle=target_angle,
       sample_time=sample_time, valid=valid, resume_allowed=resume_allowed,
       hands_on_zero_since=hands_on_zero_since,
-      driver_override=driver_override, snap_allowed=snap_allowed,
+      hard_override=hard_override, level_three=level_three, post_override_hold=post_override_hold, snap_allowed=snap_allowed,
     )
     log_paused = self.tesla_steering_pause.paused and (self.tesla_pause_log_time is None or sample_time - self.tesla_pause_log_time >= 1.0)
     if (self.tesla_steering_pause.paused != paused_before or
@@ -135,6 +138,7 @@ class ControlsExt(ModelStateBase):
                      reason=self.tesla_steering_pause.reason,
                      eps_reports_released=hands_on_zero_since is not None,
                      eps_hands_on_level=hands_on_level,
+                     post_override_hold=post_override_hold,
                      snap_allowed=snap_allowed,
                      resume_allowed=resume_allowed,
                      wheel_rate_deg_s=CS.steeringRateDeg if math.isfinite(CS.steeringRateDeg) else None,

@@ -1,4 +1,4 @@
-"""Personal Model 3 steering handover, below the unchanged EPS/Panda hard override.
+"""Personal Model 3 steering handover with an independent EPS safety fault cutoff.
 
 Torque and Tesla's EPS hands-on classification are activity estimates, not physical
 contact sensors. Their release timers must never be treated as proof of hands-off.
@@ -31,15 +31,16 @@ class TeslaSteeringPause:
     self.reason = "inactive"
 
   def update(self, CS, *, requested_active: bool, target_angle: float, sample_time: float, valid: bool, resume_allowed: bool,
-             hands_on_zero_since: float | None = None, driver_override: bool = False, snap_allowed: bool = True) -> bool:
+             hands_on_zero_since: float | None = None, hard_override: bool = False, level_three: bool = False,
+             post_override_hold: bool = False, snap_allowed: bool = True) -> bool:
     """Return lateral permission only; never set engagement, cruise, or driver contact.
 
     sample_time comes from the carState message timestamp, so duplicate/stale
     samples cannot advance timers. requested_active excludes our own pause latch.
     hands_on_zero_since is supplied only by the fresh, read-only CAN monitor;
     it identifies the current uninterrupted EPS no-holding interval.
-    driver_override covers both stock disengagement signals, including a
-    transient override between carState samples. It needs a new engagement.
+    A hard_override needs a new engagement. A level_three pause clears only
+    through normal recovery, subject to the separate hold and snap deadlines.
     """
     if not requested_active:
       self.reset()
@@ -47,7 +48,7 @@ class TeslaSteeringPause:
 
     # A hard override must go through normal disengagement/re-engagement. Releasing
     # torque alone must not clear it while the upstream active state catches up.
-    if CS.steeringDisengage or driver_override:
+    if CS.steeringDisengage or hard_override:
       self.hard_disengaged = True
     if self.hard_disengaged:
       self.paused = True
@@ -62,6 +63,30 @@ class TeslaSteeringPause:
       self.reason = "unavailable"
       return False
 
+    # A new level 3 must inhibit steering even before the next carState sample.
+    if level_three:
+      self.paused = True
+      self.entry_since = self.quiet_since = self.condition = None
+      if self.last_sample_time is None or sample_time > self.last_sample_time:
+        self.last_sample_time = sample_time
+      self.reason = "eps_driver_override"
+      return False
+
+    torque = abs(CS.steeringTorque)
+    strong_input = torque >= self.STRONG_TORQUE
+    # EPS level zero can recognize release despite residual torsion-bar torque.
+    # Its filtered classification can lag renewed force, so current strong
+    # input still vetoes this timed path.
+    eps_released = (not strong_input and hands_on_zero_since is not None and math.isfinite(hands_on_zero_since) and
+                    0 <= hands_on_zero_since <= sample_time)
+    confirmed_eps_release = eps_released and sample_time - hands_on_zero_since >= self.RECOVERY_DELAYS["released"] - 1e-9
+    hold = post_override_hold and not confirmed_eps_release
+    if hold:
+      # Re-inhibit if release evidence is lost before the hold expires.
+      # Keep the ordinary timers running so their delays do not stack.
+      self.paused = True
+      self.entry_since = None
+
     if self.last_sample_time is not None:
       if sample_time <= self.last_sample_time:
         if sample_time < self.last_sample_time:
@@ -74,21 +99,14 @@ class TeslaSteeringPause:
         self.entry_since = self.quiet_since = self.condition = None
     self.last_sample_time = sample_time
 
-    torque = abs(CS.steeringTorque)
     moving_wheel = abs(CS.steeringRateDeg) >= self.STEERING_RATE
     angle_error = abs(CS.steeringAngleDeg - target_angle)
     angle_disagreement = angle_error >= self.ANGLE_DISAGREEMENT
-    strong_input = torque >= self.STRONG_TORQUE
-    # EPS level zero can recognize release despite residual torsion-bar torque.
-    # Its filtered classification can lag renewed force, so current strong
-    # input still vetoes this timed path (alignment below is the explicit exception).
-    eps_released = (not strong_input and hands_on_zero_since is not None and math.isfinite(hands_on_zero_since) and
-                    0 <= hands_on_zero_since <= sample_time)
 
     # Agreement with the independent plan takes priority over ordinary driver
     # force and movement, both when handing back and while already active. The
     # earlier hard-override/fault/data checks and re-entry envelope still apply.
-    if snap_allowed and angle_error <= self.ALIGNMENT_ANGLE:
+    if snap_allowed and not post_override_hold and angle_error <= self.ALIGNMENT_ANGLE:
       self.entry_since = self.quiet_since = self.condition = None
       if self.paused and not resume_allowed:
         self.reason = "angle_limit"
@@ -100,7 +118,6 @@ class TeslaSteeringPause:
     if not self.paused:
       # Use the same confirmed release evidence after handback, otherwise the
       # residual torque that required EPS detection would immediately pause again.
-      confirmed_eps_release = eps_released and sample_time - hands_on_zero_since >= self.RECOVERY_DELAYS["released"] - 1e-9
       deliberate_input = torque >= self.PAUSE_TORQUE and (moving_wheel or angle_disagreement) and not confirmed_eps_release
       if deliberate_input:
         if self.entry_since is None:
@@ -136,6 +153,9 @@ class TeslaSteeringPause:
       self.quiet_since = max(self.quiet_since, hands_on_zero_since)
     self.reason = "released_eps" if eps_released and not torque_released else condition
     if sample_time - self.quiet_since >= self.RECOVERY_DELAYS[condition] - 1e-9:
+      if hold:
+        self.reason = "post_override_hold"
+        return False
       if not resume_allowed:
         # Preserve the completed quiet period, but wait for an angle that the
         # existing actuator limits can accept without an abrupt absolute clamp.

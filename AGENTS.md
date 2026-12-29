@@ -22,12 +22,12 @@ resolve conflicts, validate, and push the result to the fork.
   repository. The unused FrogTesla repository is now `dimitrypo/legacy_openpilot`.
   Preserve this alias: do not create or rename another repository to `openpilot`.
 
-This is a prebuilt release tree. The active personal changes are Python only.
-Preserve the official Panda source, signed H7 image, bootstub, binaries, models
-and `prebuilt` marker for this release. The previous TESLA-005 policy and H7
-application are historical. Never replay that image or its old protocol flags
-onto this host. A future personal firmware port needs a separate request, build
-plan and validation. Pushing C source alone cannot update the firmware.
+This is a prebuilt release tree. TESLA-008 pairs Python, Panda safety source
+and a signed H7 application. Preserve the stock bootstub, host binaries,
+models and `prebuilt` marker. On a new release, port the policy to that
+release's source and rebuild and validate its application before shipping.
+Never reuse the TESLA-005 image or its old protocol mapping. Pushing source
+alone cannot update the firmware. See TESLA-008 for build and rollback.
 
 This is a personal installation used only on Dmitry's Tesla Model 3 Highland.
 Compatibility with other owners' workflows is not a requirement. The software
@@ -170,8 +170,8 @@ install, restart, or operate the device as part of a repository-only task.
 The entries TESLA-001 through TESLA-006 document the previous 2026.002.002
 series, including its old file paths and test commands. Preserve them as history.
 The new release handles the steering protocol natively. TESLA-002 is retired.
-TESLA-005 and TESLA-006 are deferred. Level 3 and the high-angle-rate safety
-fault both trigger the stock disengagement policy again. The local backup
+TESLA-007 is the stock-firmware rollback point. TESLA-008 supersedes its
+level-3 cutoff and replaces the old TESLA-005/006 timing. The local backup
 `backup/release-mici-20261228-113041` preserves the old firmware build
 record, tools, code and exact application for reference.
 
@@ -191,6 +191,105 @@ For each subsequent change, add a stable ID with its request, before/after
 behavior, files, commit subject(s), validation and limitations, and upstream
 conflict considerations. Mark retired changes with the reason instead of
 silently removing their context.
+
+### TESLA-008 - Stage two on 2026.003.000, level-3 steering pause
+
+- On 2026-12-29 Dmitry requested the level-3 pause with independent snap
+  cooldowns. Commit subject `feat: pause Model 3 steering at level 3 and delay snapping after strong input`.
+  This is one deployment unit including the signed application. Stage one
+  fully disengaged at level 3. Now that signal alone leaves existing cruise
+  permission intact and blocks active steering while present. It never
+  engages cruise or resumes a disengaged system. The high-angle-rate EPS
+  safety fault (inhibited and error 9) still fully disengages, including a
+  transient matching pair within a batch. Preserve brake, cancel, monitoring,
+  MADS, stock AEB, Autopark, stock LKAS and actuator limits.
+- Under `opendbc_repo/opendbc/car/tesla/`, `values.py`, `interface.py` and
+  `carstate.py` pair `TeslaFlags.STEERING_PAUSE` and the base Panda safety
+  parameter bit 8 for Model 3 with a modern CAN marker. The separate SP
+  parameter retains the screen button flags. Other vehicles and the
+  dashcam-only fallback keep stock cutoffs. The existing CarController
+  independently blocks level 3. Regression cases are in
+  `opendbc_repo/opendbc/sunnypilot/car/tesla/tests/test_coop_steering.py`.
+- Under `openpilot/sunnypilot/selfdrive/controls/`, `controlsd_ext.py`,
+  `lib/tesla_hands_on.py`, `lib/tesla_steering_pause.py` and their three
+  test modules implement the following timing for the flagged vehicle.
+  The ±1° shortcut never applies at levels 2 or 3. At 0 or 1 it requires
+  both 1.0 s since the latest valid level 3 and 0.5 s since the latest
+  valid level 2. Each frame refreshes its own timestamp, including
+  intermediate frames. No earlier high level means no additional wait.
+  Level 2 by itself does not force a pause or eliminate timed recovery.
+- Level 3 resets quiet time. Hold steering off for 0.5 s from the last 3,
+  unless fresh level 0 persists for 0.2 s with torque below 1.5 Nm in
+  magnitude. Reinhibit on loss of this evidence within the hold. A low
+  torque reading by itself cannot bypass the hold. The ordinary 0.2 s
+  release and 0.5 s settled-light timers run concurrently. They can return
+  steering before snap is available. The stage-one planner, freshness and
+  re-entry limits still apply. The log event `tesla_steering_pause` includes
+  `snap_allowed` and `post_override_hold`. Level 0 is an estimate of input.
+  These times are eligibility thresholds, with no promise of EPS response.
+- In `opendbc_repo/opendbc/safety/`, `declarations.h` and `modes/tesla.h`
+  use the shared clock sample and separate state in each safety copy.
+  The TX guard independently rejects enabled angle and LKAS commands
+  before updating accepted-angle history at startup, at level 3, during
+  the hold unless release qualifies, on a high-rate fault, or when valid
+  EPAS data is older than 100 ms. Inactive tracking retains normal checks.
+  Snap is a planner decision on the host. Native tests in `tests/test_tesla.py`
+  exercise both cruise modes, startup and mode reset, MADS, invalid and
+  stale samples, timer rollover, both torque boundaries, brake and faults.
+
+#### Build, verification and rollback for TESLA-008
+
+- Reproduced the official application, signed image and bootstub byte for
+  byte from stock source before building the patch. Used offline non-root
+  ARM64 containers with a read-only root, filtered source archives and
+  temporary storage. Build image `python:3.12-bookworm` ID
+  `1881c05f01b230414fa4b1fc23f0ac4890a34d1ebdfddbf8e06324dc0bf02ff3`.
+  Used the release lock's verified SCons 4.11.1 and
+  comma-deps-gcc-arm-none-eabi 13.2.1.post103 wheels.
+- Rebuild in a clean, Git-metadata-free copy of `panda/board`,
+  `panda/tests/libpanda`, `opendbc_repo/opendbc/__init__.py` and
+  `opendbc_repo/opendbc/safety` from this commit. Start with empty
+  `panda/board/obj`. Supply the missing Panda `SConscript` and
+  `tests/libpanda/SConscript` from sunnypilot/panda
+  `bb6cef0d604324b515f60f48cf1aba281b3f4e9d` under `panda/`.
+  SHA-256 digests are respectively
+  `1897619dc6653e6361eeb980acdead37cdf1bc6c71e3c8d5b5d52a47663f73ea`
+  and `6cb0b9f8ca4b4b72d2b053f884b1bc776b0771691d7d9c3be354180874502f81`.
+  From the scratch project root with the vendored opendbc on PYTHONPATH,
+  use a root SConstruct containing `SConscript(["panda/SConscript"])` and
+  run `scons -Q -s -j2 panda/board/obj/panda_h7.bin.signed panda/board/obj/bootstub.panda_h7.bin`.
+  Keep the release's development signing configuration and version string.
+- Repeated builds agreed. The native bootstub verifier accepted the
+  development signature with the existing key header. Length, version,
+  CRC and unchanged stock bootstub were verified. Only
+  `panda/board/obj/panda_h7.bin.signed` is replaced (81,748 bytes, SHA-256
+  `eb361c141e681893a8e083e7dac99c197c64e4673984ad33e1d5a7220d87ef7d`).
+  The unused unsigned and ELF intermediates remain upstream reference
+  artifacts. Do not use them to reproduce the installed application.
+- Offline Python 3.12 trixie container with lock-verified wheels. Repeated
+  the TESLA-007 unittest command below, 236 passed. `ruff check --no-cache`
+  passed for all changed Python files. In `opendbc_repo/opendbc/safety/tests`
+  ran `python -m unittest test_tesla -q` (477 run, 48 skipped) and
+  `python -m unittest discover -s . -q` (11,808 run, 1,114 skipped), both
+  successful. The MISRA scan passed with the opendbc lock's Cppcheck
+  2.21.0. Used `misra/test_misra.sh` in the scratch archive with offline
+  dependencies in place of setup.sh and a direct coverage table comparison.
+- Synthetic 20 m/s run through Controls, Tesla parsing, CarEvents,
+  StateMachine, controller, packer and native safety hooks at 100 Hz with
+  the saved toggle off. Each cruise mode covered 725 cycles including
+  overlapping snap timers, early release, renewed hold and high-rate
+  fault exit. All 534 stock-cruise and 618 software-cruise CAN commands
+  passed the native hooks. The two safety copies agreed. This does not
+  validate real CAN timing, a route, the device flash or vehicle behavior.
+  Cruise can continue accelerating during a steering pause.
+- The normal updater compares Git tips. On startup pandad checks the
+  supported Panda's application signature, flashes a mismatch and checks
+  again. The local backup `backup/release-mici-before-tesla-008-20261229`
+  points to stage one `fea639147a014c1efa211e5f4f11bb01d4acb89e`.
+  To roll back on this base, revert the entire TESLA-008 change in a
+  forward update, verify the stage-one source and signed H7 hash below
+  together, and retain a history note. Do not swap the image alone.
+  A boot or flash failure may require separate device recovery.
 
 ### TESLA-007 - Stage one on 2026.003.000, stock Panda
 
@@ -1035,3 +1134,8 @@ on hardware; its source and prebuilt binaries are unchanged.
   firmware, models, OS manifest and other prebuilt artifacts remain intact.
   Delivery is through the existing branch with an explicit lease on the
   recorded remote tip. A device update and vehicle validation remain separate.
+
+- 2026-12-29: TESLA-008 restores steering-only pause on level 3 for the
+  modern Model 3 path with independent cooldowns and a minimum hold.
+  Built the matching H7 application from this release. Retained the
+  stage-one rollback point and stock bootstub. No upstream base change.

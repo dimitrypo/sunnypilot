@@ -106,6 +106,39 @@ static void tesla_latch_rising_edge(bool now, bool *prev, bool *latched, bool en
   *prev = now;
 }
 
+static const uint32_t TESLA_EPAS_MAX_AGE_US = 100000U;
+static const uint32_t TESLA_OVERRIDE_HOLD_US = 500000U;
+
+// Only called for checked EPAS messages. All timestamps use the same clock
+// sample in both copies. Expire the hold so it cannot recur at timer wrap.
+static void tesla_update_override(uint8_t level, uint32_t torque) {
+  const bool gap = safety_get_ts_elapsed(safety_ts, safety.tesla_epas_ts) > TESLA_EPAS_MAX_AGE_US;
+  // EPAS3S_torsionBarTorque is raw * 0.01 - 20.5 Nm. Strictly below
+  // 1.5 Nm in either direction, excluding SNA and undefined values.
+  const bool released = (level == 0U) && (torque > 1900U) && (torque < 2200U);
+  if (released && (!safety.tesla_release_candidate || gap)) {
+    safety.tesla_zero_since = safety_ts;
+  }
+  safety.tesla_release_candidate = released;
+  safety.tesla_epas_ts = safety_ts;
+  safety.tesla_epas_ready = level < 3U;
+  if (level >= 3U) {
+    safety.tesla_override_hold = true;
+    safety.tesla_override_ts = safety_ts;
+  }
+  if (safety_get_ts_elapsed(safety_ts, safety.tesla_override_ts) >= TESLA_OVERRIDE_HOLD_US) {
+    safety.tesla_override_hold = false;
+  }
+}
+
+static bool tesla_steering_inhibited(void) {
+  const uint32_t TESLA_RELEASE_US = 200000U;
+  const bool stale = safety_get_ts_elapsed(safety_ts, safety.tesla_epas_ts) > TESLA_EPAS_MAX_AGE_US;
+  const bool hold = safety.tesla_override_hold && (safety_get_ts_elapsed(safety_ts, safety.tesla_override_ts) < TESLA_OVERRIDE_HOLD_US);
+  const bool released = safety.tesla_release_candidate && (safety_get_ts_elapsed(safety_ts, safety.tesla_zero_since) >= TESLA_RELEASE_US);
+  return !safety.tesla_epas_ready || stale || safety.steering_disengage || (hold && !released);
+}
+
 static void tesla_rx_hook(const CANPacket_t *msg) {
   // Steering angle: (0.1 * val) - 819.2 in deg.
   if (msg_matches(msg, 0x370U, 0U)) {
@@ -117,8 +150,13 @@ static void tesla_rx_hook(const CANPacket_t *msg) {
     const uint8_t eac_status = msg->data[6] >> 5;  // EPAS3S_eacStatus
     const uint8_t eac_error_code = msg->data[2] >> 4;  // EPAS3S_eacErrorCode
 
-    // Disengage on normal user override, or if high angle rate fault from user overriding extremely quickly
-    safety.steering_disengage = (hands_on_level >= 3U) || ((eac_status == 0U) && (eac_error_code == 9U));
+    // Level 3 only inhibits steering for the opted-in Model 3. The EPS
+    // high-angle-rate safety fault still revokes both permissions.
+    if (safety_setup.tesla_steering_pause) {
+      tesla_update_override(hands_on_level, GET_BYTES_BE(msg, 2, 2) & 0xFFFU);
+    }
+    safety.steering_disengage = (!safety_setup.tesla_steering_pause && (hands_on_level >= 3U)) ||
+                                ((eac_status == 0U) && (eac_error_code == 9U));
   }
 
   if (msg_matches(msg, 0x3DFU, 1U)) {
@@ -232,8 +270,14 @@ static bool tesla_tx_hook(const CANPacket_t *msg) {
     bool steer_control_enabled = (steer_control_type == (uint8_t)angle_ctrl_type) ||  // ANGLE_CONTROL
                                  (steer_control_type == (uint8_t)lkas_ctrl_type);     // LANE_KEEP_ASSIST
 
-    if (steer_angle_cmd_checks_vm(desired_angle, steer_control_enabled, TESLA_STEERING_LIMITS, TESLA_STEERING_PARAMS)) {
+    // Reject incoming enabled commands before they can change the accepted
+    // angle history. Inactive tracking must still pass all standard limits.
+    if (safety_setup.tesla_steering_pause && steer_control_enabled && tesla_steering_inhibited()) {
       violation = true;
+    } else {
+      if (steer_angle_cmd_checks_vm(desired_angle, steer_control_enabled, TESLA_STEERING_LIMITS, TESLA_STEERING_PARAMS)) {
+        violation = true;
+      }
     }
 
     bool valid_steer_control_type = (steer_control_type == 0U) ||                        // NONE
@@ -337,6 +381,8 @@ static safety_config tesla_init(uint16_t param) {
 
   const uint16_t TESLA_FLAG_FSD_14 = 2;
   safety_setup.tesla_fsd_14 = GET_FLAG(param, TESLA_FLAG_FSD_14);
+  const uint16_t TESLA_FLAG_STEERING_PAUSE = 8U;
+  safety_setup.tesla_steering_pause = GET_FLAG(param, TESLA_FLAG_STEERING_PAUSE);
 
   SAFETY_UNUSED(param);
 #ifdef ALLOW_DEBUG

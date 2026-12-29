@@ -14,7 +14,9 @@ class TestTeslaSteeringPause(unittest.TestCase):
     self.now = 10.0
     self.target = 0.0
     self.zero_since = None
-    self.driver_override = False
+    self.level_three = False
+    self.post_override_hold = False
+    self.hard_override = False
 
   def step(self, *, torque=None, rate=None, angle=None, dt=0.01, active=True, valid=True, resume_allowed=True):
     for key, value in (("steeringTorque", torque), ("steeringRateDeg", rate), ("steeringAngleDeg", angle)):
@@ -22,7 +24,8 @@ class TestTeslaSteeringPause(unittest.TestCase):
         setattr(self.CS, key, value)
     self.now += dt
     return self.pause.update(self.CS, requested_active=active, target_angle=self.target, sample_time=self.now, valid=valid,
-                             resume_allowed=resume_allowed, hands_on_zero_since=self.zero_since, driver_override=self.driver_override)
+                             resume_allowed=resume_allowed, hands_on_zero_since=self.zero_since, hard_override=self.hard_override,
+                             level_three=self.level_three, post_override_hold=self.post_override_hold)
 
   def enter_pause(self):
     assert not self.step(torque=1.5)
@@ -110,11 +113,11 @@ class TestTeslaSteeringPause(unittest.TestCase):
     for _ in range(100):
       assert not self.step(torque=2.0, angle=0, rate=90)
 
-  def test_eps_level_three_beats_alignment_and_release_until_new_engagement(self):
+  def test_hard_override_beats_alignment_and_release_until_new_engagement(self):
     assert self.step(torque=4, angle=0, rate=90)
-    self.driver_override = True
+    self.hard_override = True
     assert not self.step(dt=0)  # EPAS may arrive ahead of the next carState.
-    self.driver_override = False
+    self.hard_override = False
     for _ in range(200):
       assert not self.step(torque=0, angle=0, rate=0)
       assert self.pause.hard_disengaged
@@ -122,15 +125,61 @@ class TestTeslaSteeringPause(unittest.TestCase):
     assert self.step()
 
   def test_high_angle_fault_during_eps_override_keeps_hard_latch(self):
-    self.driver_override = True
+    self.level_three = True
     assert not self.step(angle=0)
     self.CS.steeringDisengage = True
     assert not self.step()
-    self.driver_override = False
+    self.level_three = False
     self.CS.steeringDisengage = False
     for _ in range(100):
       assert not self.step()
     assert self.pause.hard_disengaged
+
+  def test_level_three_preempts_duplicate_sample_but_cannot_resume_on_duplicate(self):
+    assert self.step(angle=0)
+    self.level_three = True
+    assert not self.step(dt=0)
+    assert not self.pause.hard_disengaged
+    self.level_three = False
+    self.post_override_hold = True
+    self.zero_since = self.now
+    assert not self.step(dt=0)
+    assert self.pause.quiet_since is None
+    self.assert_recovers_after(0.2)
+    assert self.pause.reason == "released"
+
+  def test_level_three_clears_previous_release_evidence(self):
+    self.enter_pause()
+    for _ in range(19):
+      assert not self.step(torque=0)
+    self.level_three = True
+    for _ in range(100):
+      assert not self.step(angle=0)
+    self.level_three = False
+    self.post_override_hold = True
+    self.zero_since = self.now
+    self.assert_recovers_after(0.2)
+
+  def test_post_override_only_confirmed_release_can_bypass_hold(self):
+    self.post_override_hold = True
+    for _ in range(22):
+      assert not self.step(torque=0, angle=0)
+    assert self.pause.reason == "post_override_hold"
+    self.zero_since = self.now + 0.01
+    self.assert_recovers_after(0.2)
+    self.zero_since = None
+    assert not self.step(dt=0)  # renewed holding before the minimum pause expires
+
+  def test_post_override_strong_force_restarts_early_release(self):
+    self.level_three = True
+    assert not self.step(angle=0)
+    self.level_three = False
+    self.post_override_hold = True
+    self.zero_since = self.now
+    for _ in range(18):
+      assert not self.step(torque=0.1)
+    assert not self.step(torque=1.5)
+    self.assert_recovers_after(0.2, torque=0.1)
 
   def test_eps_release_recovers_despite_residual_torque_and_motion(self):
     self.enter_pause()
